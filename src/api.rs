@@ -1011,6 +1011,7 @@ mod tests {
             data_dir: temp.path().to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Some("master-token".into()),
+            compact_fts: false,
         }
         .prepare()
         .unwrap();
@@ -1096,6 +1097,7 @@ mod tests {
             data_dir: temp.path().to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Some("master-token".into()),
+            compact_fts: false,
         }
         .prepare()
         .unwrap();
@@ -1257,6 +1259,7 @@ mod tests {
             data_dir: temp.path().to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Some("master-token".into()),
+            compact_fts: false,
         }
         .prepare()
         .unwrap();
@@ -1283,6 +1286,7 @@ mod tests {
             data_dir: temp.path().to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Some("master-token".into()),
+            compact_fts: false,
         }
         .prepare()
         .unwrap();
@@ -1377,6 +1381,7 @@ mod tests {
             data_dir: temp.path().to_path_buf(),
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Some("master-token".into()),
+            compact_fts: false,
         }
         .prepare()
         .unwrap();

@@ -39,6 +39,18 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::parse()
         .prepare()
         .context("failed to prepare runtime configuration")?;
+    if config.compact_fts {
+        let store = Store::open(&config.data_dir).context("failed to open traffic store")?;
+        let stats = store.compact_fts()?;
+        println!(
+            "EREBUS_WEB_COMPACTED traffic_rows={} websocket_rows={} body_bytes_before={} body_bytes_after={}",
+            stats.traffic_rows,
+            stats.websocket_rows,
+            stats.body_bytes_before,
+            stats.body_bytes_after
+        );
+        return Ok(());
+    }
     let store = Arc::new(Store::open(&config.data_dir).context("failed to open traffic store")?);
     let state = AppState::new(config.clone(), store);
     let captures = state.captures();

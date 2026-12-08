@@ -18,6 +18,11 @@ pub struct Config {
 
     #[arg(long, env = "EREBUS_WEB_TOKEN")]
     pub token: Option<String>,
+
+    /// Rebuild the full-text indexes with the bounded preview and VACUUM the
+    /// database, then exit. Run while no web runtime is serving the data dir.
+    #[arg(long)]
+    pub compact_fts: bool,
 }
 
 impl Config {
@@ -37,6 +42,13 @@ impl Config {
             .data_dir
             .canonicalize()
             .context("failed to resolve data directory")?;
+
+        if self.compact_fts {
+            // Maintenance mode never serves the API, so it needs no usable
+            // token and must not create one in the data directory.
+            self.token = Some("compact".into());
+            return Ok(self);
+        }
 
         if self.token.as_deref().is_none_or(str::is_empty) {
             self.token = Some(load_or_create_token(&self.data_dir)?);

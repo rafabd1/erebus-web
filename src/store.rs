@@ -28,7 +28,7 @@ use crate::scope::ScopeProfile;
 const SCHEMA_VERSION: u32 = 1;
 const MAX_BATCH_ITEMS: usize = 100;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_TEXT_INDEX_BYTES: usize = 256 * 1024;
+const MAX_TEXT_INDEX_BYTES: usize = 16 * 1024;
 const MAX_BODY_PREVIEW_BYTES: usize = 64 * 1024;
 const ORPHAN_BLOB_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -49,6 +49,14 @@ pub struct Store {
     writer: Mutex<Connection>,
     blobs: BlobStore,
     fts_enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompactFtsStats {
+    pub traffic_rows: u64,
+    pub websocket_rows: u64,
+    pub body_bytes_before: u64,
+    pub body_bytes_after: u64,
 }
 
 pub struct ExtensionPairings {
@@ -127,6 +135,64 @@ impl Store {
 
     pub fn schema_version(&self) -> u32 {
         SCHEMA_VERSION
+    }
+
+    /// Rebuilds the full-text indexes with the bounded preview and reclaims the
+    /// old index pages. Run while the API is stopped: it holds the writer lock
+    /// for the duration and finishes with a VACUUM.
+    pub fn compact_fts(&self) -> anyhow::Result<CompactFtsStats> {
+        let connection = self.writer()?;
+        connection.execute_batch("PRAGMA busy_timeout=60000; PRAGMA temp_store=FILE;")?;
+        let (traffic_rows, body_bytes_before): (i64, i64) = connection.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(c3)), 0) FROM traffic_fts_content",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let websocket_rows: i64 =
+            connection.query_row("SELECT COUNT(*) FROM websocket_fts_content", [], |row| {
+                row.get(0)
+            })?;
+        let limit = MAX_TEXT_INDEX_BYTES;
+        connection.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             CREATE TEMP TABLE traffic_fts_rebuild AS
+               SELECT c0 AS observation_id, c1 AS url, c2 AS headers,
+                      substr(c3, 1, {limit}) AS body_preview
+               FROM traffic_fts_content;
+             DELETE FROM traffic_fts;
+             INSERT INTO traffic_fts(observation_id, url, headers, body_preview)
+               SELECT observation_id, url, headers, body_preview FROM traffic_fts_rebuild;
+             DROP TABLE traffic_fts_rebuild;
+             CREATE TEMP TABLE websocket_fts_rebuild AS
+               SELECT c0 AS event_id, c1 AS connection_id,
+                      substr(c2, 1, {limit}) AS payload
+               FROM websocket_fts_content;
+             DELETE FROM websocket_fts;
+             INSERT INTO websocket_fts(event_id, connection_id, payload)
+               SELECT event_id, connection_id, payload FROM websocket_fts_rebuild;
+             DROP TABLE websocket_fts_rebuild;
+             UPDATE traffic_search_fallback
+               SET body_preview = substr(body_preview, 1, {limit})
+               WHERE length(body_preview) > {limit};
+             UPDATE websocket_search_fallback
+               SET payload = substr(payload, 1, {limit})
+               WHERE length(payload) > {limit};
+             INSERT INTO traffic_fts(traffic_fts) VALUES('optimize');
+             INSERT INTO websocket_fts(websocket_fts) VALUES('optimize');
+             COMMIT;"
+        ))?;
+        connection.execute_batch("VACUUM;")?;
+        let body_bytes_after: i64 = connection.query_row(
+            "SELECT COALESCE(SUM(length(c3)), 0) FROM traffic_fts_content",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(CompactFtsStats {
+            traffic_rows: traffic_rows as u64,
+            websocket_rows: websocket_rows as u64,
+            body_bytes_before: body_bytes_before as u64,
+            body_bytes_after: body_bytes_after as u64,
+        })
     }
 
     pub fn create_session(&self, input: CreateSession) -> anyhow::Result<CaptureSession> {
@@ -2606,12 +2672,28 @@ fn headers_text(headers: &[HeaderField]) -> String {
 }
 
 fn index_preview(request: &DecodedBody, response: &DecodedBody) -> String {
-    [request, response]
-        .into_iter()
-        .filter_map(|body| body.bytes.as_deref())
-        .filter_map(|bytes| safe_utf8_prefix(bytes, MAX_TEXT_INDEX_BYTES))
-        .collect::<Vec<_>>()
-        .join("\n")
+    // FTS5 with the trigram tokenizer stores an entry for every three-byte
+    // sequence, so indexing whole bodies multiplies the database size. Keep a
+    // bounded searchable preview and leave the complete body in the blob
+    // store; the response is the useful side, so it gets the budget first.
+    let mut preview = String::new();
+    if let Some(bytes) = response.bytes.as_deref() {
+        if let Some(text) = safe_utf8_prefix(bytes, MAX_TEXT_INDEX_BYTES) {
+            preview.push_str(text);
+        }
+    }
+    if preview.len() < MAX_TEXT_INDEX_BYTES {
+        if let Some(bytes) = request.bytes.as_deref() {
+            let remaining = MAX_TEXT_INDEX_BYTES - preview.len();
+            if remaining > 1 {
+                if let Some(text) = safe_utf8_prefix(bytes, remaining - 1) {
+                    preview.push('\n');
+                    preview.push_str(text);
+                }
+            }
+        }
+    }
+    preview
 }
 
 fn safe_utf8_prefix(bytes: &[u8], limit: usize) -> Option<&str> {
@@ -2971,6 +3053,80 @@ mod tests {
                 "fallback search missed {term}"
             );
         }
+    }
+
+    #[test]
+    fn fts_indexes_a_bounded_body_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                label: "preview".into(),
+                source: "extension".into(),
+                scope_profile_id: None,
+            })
+            .unwrap();
+        let mut capture = event(1, "https://example.com/large", "2026-11-20T12:00:00Z");
+        let response_body = "A".repeat(MAX_TEXT_INDEX_BYTES * 4);
+        capture.response = Some(CapturedResponse {
+            status: 200,
+            headers: vec![],
+            body: Some(CapturedBody {
+                encoding: BodyEncoding::Utf8,
+                data: response_body.clone().into(),
+                state: BodyState::Complete,
+                reason: None,
+                original_size: Some(response_body.len() as u64),
+            }),
+        });
+        store
+            .ingest_http(HttpIngestBatch {
+                producer_id: "preview-producer".into(),
+                session_id: session.id,
+                events: vec![capture],
+            })
+            .unwrap();
+
+        let connection = store.writer().unwrap();
+        let length: i64 = connection
+            .query_row("SELECT length(c3) FROM traffic_fts_content", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(length > 0);
+        assert!(length as usize <= MAX_TEXT_INDEX_BYTES);
+    }
+
+    #[test]
+    fn compact_fts_truncates_legacy_previews_and_reclaims_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        {
+            let connection = store.writer().unwrap();
+            let legacy = "B".repeat(MAX_TEXT_INDEX_BYTES * 2);
+            connection
+                .execute(
+                    "INSERT INTO traffic_fts(observation_id, url, headers, body_preview)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params!["legacy", "https://example.com/legacy", "", legacy],
+                )
+                .unwrap();
+        }
+
+        let stats = store.compact_fts().unwrap();
+        assert_eq!(stats.traffic_rows, 1);
+        assert!(stats.body_bytes_before > stats.body_bytes_after);
+        assert!(stats.body_bytes_after <= MAX_TEXT_INDEX_BYTES as u64);
+
+        let connection = store.writer().unwrap();
+        let length: i64 = connection
+            .query_row(
+                "SELECT length(c3) FROM traffic_fts_content WHERE c0 = 'legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(length as usize <= MAX_TEXT_INDEX_BYTES);
     }
 
     #[test]
