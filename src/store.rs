@@ -2677,21 +2677,22 @@ fn index_preview(request: &DecodedBody, response: &DecodedBody) -> String {
     // bounded searchable preview and leave the complete body in the blob
     // store; the response is the useful side, so it gets the budget first.
     let mut preview = String::new();
-    if let Some(bytes) = response.bytes.as_deref() {
-        if let Some(text) = safe_utf8_prefix(bytes, MAX_TEXT_INDEX_BYTES) {
-            preview.push_str(text);
-        }
+    if let Some(text) = response
+        .bytes
+        .as_deref()
+        .and_then(|bytes| safe_utf8_prefix(bytes, MAX_TEXT_INDEX_BYTES))
+    {
+        preview.push_str(text);
     }
-    if preview.len() < MAX_TEXT_INDEX_BYTES {
-        if let Some(bytes) = request.bytes.as_deref() {
-            let remaining = MAX_TEXT_INDEX_BYTES - preview.len();
-            if remaining > 1 {
-                if let Some(text) = safe_utf8_prefix(bytes, remaining - 1) {
-                    preview.push('\n');
-                    preview.push_str(text);
-                }
-            }
-        }
+    let remaining = MAX_TEXT_INDEX_BYTES.saturating_sub(preview.len());
+    if remaining > 1
+        && let Some(text) = request
+            .bytes
+            .as_deref()
+            .and_then(|bytes| safe_utf8_prefix(bytes, remaining - 1))
+    {
+        preview.push('\n');
+        preview.push_str(text);
     }
     preview
 }
@@ -3073,7 +3074,7 @@ mod tests {
             headers: vec![],
             body: Some(CapturedBody {
                 encoding: BodyEncoding::Utf8,
-                data: response_body.clone().into(),
+                data: response_body.clone(),
                 state: BodyState::Complete,
                 reason: None,
                 original_size: Some(response_body.len() as u64),
