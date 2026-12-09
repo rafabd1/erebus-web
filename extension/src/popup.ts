@@ -54,7 +54,7 @@ function render(state: ExtensionState): void {
   latestState = state;
   connection.textContent = state.configured
     ? state.automationConnected
-      ? "Paired · agent online"
+      ? `Paired · ${state.capture ? "capturing" : "control only"} · agent online`
       : "Paired · waiting"
     : "Not paired";
   connection.classList.toggle("connected", state.configured);
@@ -71,7 +71,9 @@ function render(state: ExtensionState): void {
     tabStatus.className = `status ${active.status}`;
     tabDetail.textContent = [
       active.title ?? active.url ?? `Tab ${active.tabId}`,
-      `${active.captured} HTTP exchanges`,
+      active.capture === false
+        ? "capture off"
+        : `${active.captured} HTTP exchanges`,
       active.gaps.length > 0 ? `${active.gaps.length} capture gap(s)` : undefined,
       active.lastError
     ]

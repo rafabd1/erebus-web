@@ -36,4 +36,29 @@ describe("extension bootstrap", () => {
       ).nextSequence
     ).toBe(1);
   });
+
+  it("carries the explicit capture state and defaults to capturing", () => {
+    expect(
+      configFromBootstrap(
+        {
+          serverUrl: "http://127.0.0.1:8789",
+          token: "token",
+          sessionId: "control",
+          capture: false
+        },
+        "install-a"
+      ).capture
+    ).toBe(false);
+
+    expect(
+      configFromBootstrap(
+        {
+          serverUrl: "http://127.0.0.1:8789",
+          token: "token",
+          sessionId: "manual"
+        },
+        "install-a"
+      ).capture
+    ).toBe(true);
+  });
 });

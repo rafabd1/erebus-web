@@ -25,7 +25,7 @@ use crate::graph;
 use crate::model::*;
 use crate::scope::ScopeProfile;
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const MAX_BATCH_ITEMS: usize = 100;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT_INDEX_BYTES: usize = 16 * 1024;
@@ -111,6 +111,7 @@ impl Store {
         )?;
         let transaction = connection.transaction()?;
         transaction.execute_batch(schema::BASE)?;
+        migrate_capture_sessions(&transaction)?;
         ensure_default_scope(&transaction)?;
         transaction.commit()?;
         let fts_enabled = match connection.execute_batch(schema::FTS) {
@@ -195,7 +196,16 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     pub fn create_session(&self, input: CreateSession) -> anyhow::Result<CaptureSession> {
+        self.create_session_with_capture(input, true)
+    }
+
+    pub fn create_session_with_capture(
+        &self,
+        input: CreateSession,
+        capture: bool,
+    ) -> anyhow::Result<CaptureSession> {
         let label = input.label.trim();
         if label.is_empty() {
             return Err(invalid("session label cannot be empty"));
@@ -242,16 +252,18 @@ impl Store {
             started_at: now(),
             ended_at: None,
             scope_profile_id,
+            capture,
         };
         let inserted = transaction.execute(
-            "INSERT INTO capture_sessions(id, label, source, started_at, scope_profile_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO capture_sessions(id, label, source, started_at, scope_profile_id, capture)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 session.id,
                 session.label,
                 session.source,
                 session.started_at,
-                session.scope_profile_id
+                session.scope_profile_id,
+                session.capture
             ],
         );
         if let Err(error) = inserted {
@@ -272,19 +284,10 @@ impl Store {
     pub fn list_sessions(&self) -> anyhow::Result<Vec<CaptureSession>> {
         let connection = self.reader()?;
         let mut statement = connection.prepare(
-            "SELECT id, label, source, started_at, ended_at, scope_profile_id
+            "SELECT id, label, source, started_at, ended_at, scope_profile_id, capture
              FROM capture_sessions ORDER BY started_at DESC",
         )?;
-        let rows = statement.query_map([], |row| {
-            Ok(CaptureSession {
-                id: row.get(0)?,
-                label: row.get(1)?,
-                source: row.get(2)?,
-                started_at: row.get(3)?,
-                ended_at: row.get(4)?,
-                scope_profile_id: row.get(5)?,
-            })
-        })?;
+        let rows = statement.query_map([], row_to_capture_session)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -292,7 +295,7 @@ impl Store {
         let connection = self.reader()?;
         connection
             .query_row(
-                "SELECT id, label, source, started_at, ended_at, scope_profile_id
+                "SELECT id, label, source, started_at, ended_at, scope_profile_id, capture
                  FROM capture_sessions WHERE id = ?1",
                 [id],
                 row_to_capture_session,
@@ -395,19 +398,10 @@ impl Store {
             )?;
             connection
                 .query_row(
-                    "SELECT id, label, source, started_at, ended_at, scope_profile_id
+                    "SELECT id, label, source, started_at, ended_at, scope_profile_id, capture
                      FROM capture_sessions WHERE id = ?1",
                     [id],
-                    |row| {
-                        Ok(CaptureSession {
-                            id: row.get(0)?,
-                            label: row.get(1)?,
-                            source: row.get(2)?,
-                            started_at: row.get(3)?,
-                            ended_at: row.get(4)?,
-                            scope_profile_id: row.get(5)?,
-                        })
-                    },
+                    row_to_capture_session,
                 )
                 .optional()
                 .map_err(anyhow::Error::from)?
@@ -437,6 +431,31 @@ impl Store {
             ),
         }
         Ok(session)
+    }
+
+    pub fn set_session_capture(
+        &self,
+        id: &str,
+        capture: bool,
+    ) -> anyhow::Result<Option<CaptureSession>> {
+        let connection = self.writer()?;
+        let changed = connection.execute(
+            "UPDATE capture_sessions SET capture = ?2
+             WHERE id = ?1 AND ended_at IS NULL",
+            params![id, capture],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        connection
+            .query_row(
+                "SELECT id, label, source, started_at, ended_at, scope_profile_id, capture
+                 FROM capture_sessions WHERE id = ?1",
+                [id],
+                row_to_capture_session,
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn delete_session(&self, id: &str) -> anyhow::Result<Option<SessionDeleteResult>> {
@@ -2432,6 +2451,32 @@ fn normalize_annotation(body: String, tags: Vec<String>) -> anyhow::Result<(Stri
     Ok((body, normalized_tags))
 }
 
+fn migrate_capture_sessions(transaction: &Transaction<'_>) -> anyhow::Result<()> {
+    let has_capture: i64 = transaction.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('capture_sessions') WHERE name = 'capture'",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_capture > 0 {
+        return Ok(());
+    }
+    transaction.execute(
+        "ALTER TABLE capture_sessions
+         ADD COLUMN capture INTEGER NOT NULL DEFAULT 1 CHECK (capture IN (0, 1))",
+        [],
+    )?;
+    // Older builds created these sessions during automatic extension discovery
+    // and captured every controlled tab. Keep their evidence, but require an
+    // explicit start before they record more traffic.
+    transaction.execute(
+        "UPDATE capture_sessions
+         SET capture = 0
+         WHERE ended_at IS NULL AND source GLOB 'extension:*'",
+        [],
+    )?;
+    Ok(())
+}
+
 fn ensure_default_scope(transaction: &Transaction<'_>) -> anyhow::Result<()> {
     let timestamp = now();
     transaction.execute(
@@ -2717,6 +2762,7 @@ fn row_to_capture_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<CaptureSe
         started_at: row.get(3)?,
         ended_at: row.get(4)?,
         scope_profile_id: row.get(5)?,
+        capture: row.get(6)?,
     })
 }
 
@@ -3128,6 +3174,80 @@ mod tests {
             )
             .unwrap();
         assert!(length as usize <= MAX_TEXT_INDEX_BYTES);
+    }
+
+    #[test]
+    fn control_sessions_stay_quiet_until_capture_is_armed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let session = store
+            .create_session_with_capture(
+                CreateSession {
+                    label: "extension control".into(),
+                    source: "extension:test".into(),
+                    scope_profile_id: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!session.capture);
+        assert!(!store.list_sessions().unwrap()[0].capture);
+
+        assert!(
+            store
+                .set_session_capture(&session.id, true)
+                .unwrap()
+                .unwrap()
+                .capture
+        );
+        assert!(store.session(&session.id).unwrap().unwrap().capture);
+
+        store.end_session(&session.id).unwrap();
+        assert!(
+            store
+                .set_session_capture(&session.id, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn opening_a_legacy_database_demotes_open_extension_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let database_path = temp.path().join("traffic.sqlite");
+        {
+            let connection = Connection::open(&database_path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     CREATE TABLE scope_profiles (
+                         id TEXT PRIMARY KEY,
+                         name TEXT NOT NULL,
+                         version INTEGER NOT NULL DEFAULT 1,
+                         created_at TEXT NOT NULL,
+                         updated_at TEXT NOT NULL
+                     );
+                     CREATE TABLE capture_sessions (
+                         id TEXT PRIMARY KEY,
+                         label TEXT NOT NULL,
+                         source TEXT NOT NULL,
+                         started_at TEXT NOT NULL,
+                         ended_at TEXT,
+                         scope_profile_id TEXT NOT NULL REFERENCES scope_profiles(id)
+                     );
+                     INSERT INTO scope_profiles(id, name, version, created_at, updated_at)
+                     VALUES ('default', 'Default', 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z');
+                     INSERT INTO capture_sessions(id, label, source, started_at, ended_at, scope_profile_id)
+                     VALUES ('legacy', 'Chromium extension', 'extension:test',
+                             '2026-12-01T00:00:00Z', NULL, 'default');",
+                )
+                .unwrap();
+        }
+
+        let store = Store::open(temp.path()).unwrap();
+        let sessions = store.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].capture);
     }
 
     #[test]

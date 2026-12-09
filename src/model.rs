@@ -229,6 +229,9 @@ pub struct CaptureSession {
     pub started_at: String,
     pub ended_at: Option<String>,
     pub scope_profile_id: String,
+    /// False for browser-control sessions that must not record traffic until
+    /// the caller explicitly turns capture on.
+    pub capture: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]

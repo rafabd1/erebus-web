@@ -226,6 +226,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/end", post(end_session))
+        .route("/sessions/{id}/capture", post(set_session_capture))
         .route("/sessions/{id}/proxy/start", post(start_session_proxy))
         .route("/sessions/{id}/proxy/stop", post(stop_session_proxy))
         .route("/sessions/{id}/pairing", post(create_pairing))
@@ -336,6 +337,12 @@ async fn request_shutdown(State(state): State<AppState>) -> StatusCode {
 struct CreateSessionQuery {
     #[serde(default)]
     proxy: bool,
+    capture: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CaptureToggleRequest {
+    capture: bool,
 }
 
 #[derive(Deserialize)]
@@ -397,8 +404,9 @@ async fn create_session(
     upstream_tls
         .validate()
         .map_err(|error| AppError::InvalidInput(error.to_string()))?;
+    let capture = query.capture.unwrap_or(true);
     let session = state
-        .run_blocking(move || store.create_session(input.session))
+        .run_blocking(move || store.create_session_with_capture(input.session, capture))
         .await?;
     let proxy = if query.proxy {
         match state.captures.start(&session.id, Some(upstream_tls)).await {
@@ -611,6 +619,31 @@ async fn end_session(
     Ok(Json(CaptureSessionView::new(
         session,
         None,
+        upstream_tls_mode,
+    )))
+}
+
+async fn set_session_capture(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<CaptureToggleRequest>,
+) -> Result<Json<CaptureSessionView>, AppError> {
+    let store = state.store.clone();
+    let session_id = id.clone();
+    let session = state
+        .run_blocking(move || store.set_session_capture(&session_id, input.capture))
+        .await?
+        .ok_or_else(|| {
+            AppError::InvalidInput("capture sessions can only change before they end".into())
+        })?;
+    let proxy = state.captures.descriptor(&id).await;
+    let upstream_tls_mode = state
+        .captures
+        .upstream_tls_mode(&id)
+        .map_err(AppError::Storage)?;
+    Ok(Json(CaptureSessionView::new(
+        session,
+        proxy,
         upstream_tls_mode,
     )))
 }

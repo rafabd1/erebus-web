@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS capture_sessions (
     source TEXT NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT,
-    scope_profile_id TEXT NOT NULL REFERENCES scope_profiles(id)
+    scope_profile_id TEXT NOT NULL REFERENCES scope_profiles(id),
+    capture INTEGER NOT NULL DEFAULT 1 CHECK (capture IN (0, 1))
 );
 CREATE TRIGGER IF NOT EXISTS reserve_active_browser_source
 BEFORE INSERT ON capture_sessions

@@ -103,6 +103,8 @@ export interface RuntimeConfig {
   sessionId: string;
   producerId: string;
   nextSequence: number;
+  /** False while this session is paired for browser control without capture. */
+  capture?: boolean;
   proxyUrl?: string;
   caPem?: string;
 }
@@ -121,17 +123,20 @@ export interface TabCaptureState {
   tabId: number;
   title?: string;
   url?: string;
-  status: "attaching" | "capturing" | "detached" | "error";
+  status: "attaching" | "controlling" | "capturing" | "detached" | "error";
   lastError?: string;
   captured: number;
   gaps: CaptureGap[];
   startedAt: string;
+  /** False while the tab is controlled without recording traffic. */
+  capture?: boolean;
   /** Runtime and capture session that own this tab. */
   target?: QueueTarget;
 }
 
 export interface ExtensionState {
   configured: boolean;
+  capture: boolean;
   tabs: TabCaptureState[];
   queued: number;
   deadLetters: number;
@@ -179,6 +184,7 @@ export type PopupRequest =
       serverUrl: string;
       token: string;
       sessionId: string;
+      capture?: boolean;
       proxyUrl?: string;
       caPem?: string;
     }

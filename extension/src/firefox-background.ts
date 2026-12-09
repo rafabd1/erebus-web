@@ -122,6 +122,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
           sessionId,
           producerId: sameSession ? previous.producerId : crypto.randomUUID(),
           nextSequence: sameSession ? previous.nextSequence : 1,
+          capture: message.capture ?? true,
           ...(proxyUrl ? { proxyUrl } : {}),
           ...(caPem ? { caPem } : {})
         };
@@ -165,6 +166,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
 function currentState(config: RuntimeConfig | undefined): ExtensionState {
   return {
     configured: config !== undefined,
+    capture: config?.capture !== false,
     tabs: [...tabStates.values()].sort((a, b) => a.tabId - b.tabId),
     queued: 0,
     deadLetters: 0,
@@ -340,13 +342,23 @@ async function refreshAutomaticPairing(force: boolean): Promise<RuntimeConfig | 
   if (records.length === 0) return previous[0];
   const next = records.map((record) => {
     const current = previous.find((config) => config.serverUrl === record.serverUrl && config.sessionId === record.sessionId);
-    if (current) return current;
+    if (current) {
+      return {
+        ...current,
+        capture: record.capture ?? current.capture ?? true
+      };
+    }
     const priorSession = previous.find((config) => config.sessionId === record.sessionId);
     return configFromBootstrap(record, installId, priorSession);
   });
   const changed = next.some((config) => {
     const prior = previous.find((candidate) => sameTarget(queueTarget(candidate), queueTarget(config)));
-    return !prior || prior.token !== config.token || prior.serverUrl !== config.serverUrl;
+    return (
+      !prior ||
+      prior.token !== config.token ||
+      prior.serverUrl !== config.serverUrl ||
+      (prior.capture !== false) !== (config.capture !== false)
+    );
   });
   await saveConfigs(next);
   if (changed) restartAutomationLoop();

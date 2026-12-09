@@ -2,6 +2,7 @@ export interface PairingRecord {
   serverUrl: string;
   token: string;
   sessionId: string;
+  capture?: boolean;
   proxyUrl?: string;
   caPem?: string;
 }
@@ -29,6 +30,7 @@ export function parsePairingRecord(value: string): PairingRecord {
     serverUrl,
     token,
     sessionId,
+    ...(typeof record.capture === "boolean" ? { capture: record.capture } : {}),
     ...(proxyUrl ? { proxyUrl } : {}),
     ...(caPem ? { caPem } : {})
   };

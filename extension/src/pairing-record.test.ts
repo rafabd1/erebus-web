@@ -19,6 +19,19 @@ describe("parsePairingRecord", () => {
     });
   });
 
+  it("keeps an explicit control-only pairing", () => {
+    expect(
+      parsePairingRecord(
+        JSON.stringify({
+          serverUrl: "http://127.0.0.1:8789",
+          token: "token-1",
+          sessionId: "session-1",
+          capture: false,
+        }),
+      ),
+    ).toMatchObject({ capture: false });
+  });
+
   it("keeps Firefox proxy and certificate details", () => {
     expect(
       parsePairingRecord(

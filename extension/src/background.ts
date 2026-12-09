@@ -163,18 +163,26 @@ async function initialize(): Promise<void> {
   await ensureAutomaticPairing();
   await chrome.alarms.create(FLUSH_ALARM, { periodInMinutes: 0.5 });
   for (const state of savedTabs) {
-    if (state.status === "capturing" || state.status === "attaching") {
-      await recordGap(
-        state.tabId,
-        "extension service worker restarted; in-flight requests may be incomplete",
-        1
-      );
+    if (
+      state.status === "capturing" ||
+      state.status === "attaching" ||
+      state.status === "controlling"
+    ) {
+      if (state.capture !== false) {
+        await recordGap(
+          state.tabId,
+          "extension service worker restarted; in-flight requests may be incomplete",
+          1
+        );
+      }
       const config = state.target ? await configForTarget(state.target).catch(() => undefined) : await requireConfig().catch(() => undefined);
       if (!config) {
         await markTabError(state.tabId, "the capture session that owned this tab is no longer connected");
         continue;
       }
-      await attachTab(state.tabId, true, config).catch((error) => markTabError(state.tabId, errorMessage(error)));
+      await attachTab(state.tabId, true, config, state.capture ?? config.capture !== false).catch(
+        (error) => markTabError(state.tabId, errorMessage(error))
+      );
     }
   }
   await flushAll();
@@ -195,6 +203,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
                 token: config.token,
                 sessionId: config.sessionId,
                 producerId: config.producerId,
+                capture: config.capture !== false,
                 ...(config.proxyUrl ? { proxyUrl: config.proxyUrl } : {}),
                 ...(config.caPem ? { caPem: config.caPem } : {})
               }
@@ -209,6 +218,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
       const sessionId = message.sessionId.trim();
       const proxyUrl = message.proxyUrl?.trim() || undefined;
       const caPem = message.caPem?.trim() || undefined;
+      const capture = message.capture ?? true;
       if (!token || !sessionId) throw new Error("token and capture session are required");
       const counts = await queueCounts();
       const locked = counts.queued > 0 || hasActiveCapture();
@@ -226,7 +236,14 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
         }
         const next = reboundConfig(
             current,
-            { serverUrl, token, sessionId, ...(proxyUrl ? { proxyUrl } : {}), ...(caPem ? { caPem } : {}) },
+            {
+              serverUrl,
+              token,
+              sessionId,
+              capture,
+              ...(proxyUrl ? { proxyUrl } : {}),
+              ...(caPem ? { caPem } : {})
+            },
             () => crypto.randomUUID()
           );
         return {
@@ -244,7 +261,7 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
     }
     case "startCurrentTab": {
       const tab = await activeTab();
-      await attachTab(tab.id!, false, await requireConfig());
+      await attachTab(tab.id!, false, await requireConfig(), true);
       return { ok: true, state: await currentState() };
     }
     case "stopCurrentTab": {
@@ -273,7 +290,12 @@ async function handlePopupMessage(message: PopupRequest): Promise<PopupResponse>
   }
 }
 
-async function attachTab(tabId: number, restoring: boolean, config: RuntimeConfig): Promise<void> {
+async function attachTab(
+  tabId: number,
+  restoring: boolean,
+  config: RuntimeConfig,
+  capture = config.capture !== false
+): Promise<void> {
   const tab = await chrome.tabs.get(tabId);
   const targetUrl = tab.url || tab.pendingUrl;
   if (!targetUrl || (!/^https?:/i.test(targetUrl) && targetUrl !== "about:blank")) {
@@ -289,7 +311,8 @@ async function attachTab(tabId: number, restoring: boolean, config: RuntimeConfi
     tabId,
     ...(tab.title ? { title: tab.title } : {}),
     ...(tab.url ? { url: tab.url } : {}),
-    status: "attaching",
+    status: capture ? "attaching" : "controlling",
+    capture,
     captured: previous?.captured ?? 0,
     gaps: previous?.gaps ?? [],
     startedAt: previous?.startedAt ?? new Date().toISOString(),
@@ -303,25 +326,54 @@ async function attachTab(tabId: number, restoring: boolean, config: RuntimeConfi
     const message = errorMessage(error);
     if (!restoring || !message.toLowerCase().includes("already attached")) throw error;
   }
-  await sendCommand(tabId, "Network.enable", {
-    maxPostDataSize: 2 * 1024 * 1024,
-    maxResourceBufferSize: 2 * 1024 * 1024,
-    maxTotalBufferSize: 16 * 1024 * 1024
-  });
+  pendingRequests.set(tabId, new Map());
+  pendingSockets.set(tabId, new Map());
+
+  if (capture) {
+    await sendCommand(tabId, "Network.enable", {
+      maxPostDataSize: 2 * 1024 * 1024,
+      maxResourceBufferSize: 2 * 1024 * 1024,
+      maxTotalBufferSize: 16 * 1024 * 1024
+    });
+  } else {
+    await sendCommand(tabId, "Network.disable").catch(() => undefined);
+  }
   if (activeRecordings.has(tabId)) {
     await startTabScreencast(tabId);
   }
 
-  pendingRequests.set(tabId, new Map());
-  pendingSockets.set(tabId, new Map());
   const { lastError: _lastError, ...activeState } = tabStates.get(tabId)!;
-  tabStates.set(tabId, { ...activeState, status: "capturing" });
+  tabStates.set(tabId, { ...activeState, status: capture ? "capturing" : "controlling" });
   await persistTabs();
-  await chrome.action.setBadgeBackgroundColor({ tabId, color: "#1f8f5f" });
-  await chrome.action.setBadgeText({ tabId, text: "REC" });
+  if (capture) {
+    await chrome.action.setBadgeBackgroundColor({ tabId, color: "#1f8f5f" });
+    await chrome.action.setBadgeText({ tabId, text: "REC" });
+  } else {
+    await chrome.action.setBadgeText({ tabId, text: "" });
+  }
   await chrome.action
-    .setTitle({ tabId, title: "Erebus is controlling and capturing this tab" })
+    .setTitle({
+      tabId,
+      title: capture
+        ? "Erebus is controlling and capturing this tab"
+        : "Erebus is controlling this tab; capture is off"
+    })
     .catch(() => undefined);
+}
+
+async function applyCaptureModes(configs: RuntimeConfig[]): Promise<void> {
+  for (const state of [...tabStates.values()]) {
+    if (!state.target) continue;
+    const config = configs.find((candidate) =>
+      sameTarget(queueTarget(candidate), state.target!)
+    );
+    if (!config) continue;
+    const capture = config.capture !== false;
+    if ((state.capture !== false) === capture) continue;
+    await attachTab(state.tabId, true, config, capture).catch((error) =>
+      markTabError(state.tabId, errorMessage(error))
+    );
+  }
 }
 
 async function stopTab(tabId: number): Promise<void> {
@@ -358,6 +410,11 @@ async function handleDebuggerEvent(
   method: string,
   params: Record<string, unknown>
 ): Promise<void> {
+  // Network events can still arrive while a command temporarily enables the
+  // domain, but only an armed tab may keep request or WebSocket evidence.
+  if (method !== "Page.screencastFrame" && tabStates.get(tabId)?.capture === false) {
+    return;
+  }
   switch (method) {
     case "Page.screencastFrame":
       await onScreencastFrame(tabId, params);
@@ -909,6 +966,7 @@ async function currentState(): Promise<ExtensionState> {
   ]);
   return {
     configured: configs.length > 0,
+    capture: configs[0]?.capture !== false,
     tabs: [...tabStates.values()].sort((a, b) => a.tabId - b.tabId),
     ...counts,
     pairingLocked: counts.queued > 0 || hasActiveCapture(),
@@ -983,8 +1041,16 @@ function chromiumAutomationApi(config: RuntimeConfig) {
   },
   async ensureAttached(tabId: number): Promise<void> {
     const current = tabStates.get(tabId);
-    if (current?.status === "capturing" && current.target && sameTarget(current.target, queueTarget(config))) return;
-    await attachTab(tabId, true, config);
+    const capture = config.capture !== false;
+    if (
+      current?.target &&
+      sameTarget(current.target, queueTarget(config)) &&
+      (current.status === "capturing" || current.status === "controlling") &&
+      current.capture === capture
+    ) {
+      return;
+    }
+    await attachTab(tabId, true, config, capture);
   },
   createTab(url?: string): Promise<chrome.tabs.Tab> {
     return chrome.tabs.create({ url, active: true });
@@ -1135,7 +1201,8 @@ async function automationTabs(): Promise<import("./protocol").ExtensionAutomatio
           active: tab.active,
           attached:
             tabStates.get(tab.id)?.status === "capturing" ||
-            tabStates.get(tab.id)?.status === "attaching",
+            tabStates.get(tab.id)?.status === "attaching" ||
+            tabStates.get(tab.id)?.status === "controlling",
           ...(tab.title ? { title: tab.title } : {}),
           ...(tab.url ? { url: tab.url } : {}),
           ...(tab.status ? { status: tab.status } : {})
@@ -1169,7 +1236,12 @@ async function refreshAutomaticPairing(force: boolean): Promise<RuntimeConfig | 
   if (records.length === 0) return previous[0];
   const next = records.map((record) => {
     const current = previous.find((config) => config.serverUrl === record.serverUrl && config.sessionId === record.sessionId);
-    if (current) return current;
+    if (current) {
+      return {
+        ...current,
+        capture: record.capture ?? current.capture ?? true
+      };
+    }
     const priorSession = previous.find((config) => config.sessionId === record.sessionId);
     return configFromBootstrap(record, installId, priorSession);
   });
@@ -1177,9 +1249,14 @@ async function refreshAutomaticPairing(force: boolean): Promise<RuntimeConfig | 
     const prior = previous.find((candidate) => sameTarget(queueTarget(candidate), queueTarget(config)));
     return !prior || prior.token !== config.token;
   });
+  const captureChanged = next.some((config) => {
+    const prior = previous.find((candidate) => sameTarget(queueTarget(candidate), queueTarget(config)));
+    return prior !== undefined && (prior.capture !== false) !== (config.capture !== false);
+  });
   await saveConfigs(next);
   if (changed) activeDeliveryController?.abort();
-  if (changed) restartAutomationLoop();
+  if (changed || captureChanged) restartAutomationLoop();
+  if (captureChanged) await applyCaptureModes(next);
   return next[0];
 }
 
@@ -1364,7 +1441,9 @@ function incrementCaptured(tabId: number): void {
 
 function hasActiveCapture(): boolean {
   return [...tabStates.values()].some(
-    (state) => state.status === "capturing" || state.status === "attaching"
+    (state) =>
+      state.capture !== false &&
+      (state.status === "capturing" || state.status === "attaching")
   );
 }
 

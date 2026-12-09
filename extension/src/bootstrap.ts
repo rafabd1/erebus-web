@@ -6,6 +6,7 @@ export interface BootstrapRecord {
   serverUrl: string;
   token: string;
   sessionId: string;
+  capture?: boolean;
   proxyUrl?: string;
   caPem?: string;
 }
@@ -13,6 +14,7 @@ export interface BootstrapRecord {
 interface BootstrapUnchangedRecord {
   serverUrl: string;
   sessionId: string;
+  capture?: boolean;
   unchanged: true;
 }
 
@@ -48,7 +50,11 @@ export async function discoverErebuses(
           const retained = known.find((config) =>
             config.serverUrl === record.serverUrl && config.sessionId === record.sessionId
           );
-          return retained ? [retained] : [];
+          if (!retained) return [];
+          return [{
+            ...retained,
+            ...(typeof record.capture === "boolean" ? { capture: record.capture } : {})
+          }];
         }
         return typeof record.serverUrl === "string" &&
           typeof record.token === "string" &&
@@ -57,6 +63,7 @@ export async function discoverErebuses(
               serverUrl: record.serverUrl,
               token: record.token,
               sessionId: record.sessionId,
+              ...(typeof record.capture === "boolean" ? { capture: record.capture } : {}),
               ...(typeof record.proxyUrl === "string" ? { proxyUrl: record.proxyUrl } : {}),
               ...(typeof record.caPem === "string" ? { caPem: record.caPem } : {})
             } satisfies BootstrapRecord]
@@ -97,6 +104,7 @@ export function configFromBootstrap(
     sessionId: record.sessionId,
     producerId: installId,
     nextSequence: sameSession ? previous.nextSequence : 1,
+    capture: record.capture ?? previous?.capture ?? true,
     ...(record.proxyUrl ? { proxyUrl: record.proxyUrl } : {}),
     ...(record.caPem ? { caPem: record.caPem } : {})
   };
