@@ -2491,14 +2491,25 @@ fn ensure_default_scope(transaction: &Transaction<'_>) -> anyhow::Result<()> {
 fn session_scope_profile(connection: &Connection, session_id: &str) -> anyhow::Result<String> {
     let session = connection
         .query_row(
-            "SELECT scope_profile_id, ended_at FROM capture_sessions WHERE id = ?1",
+            "SELECT scope_profile_id, ended_at, capture FROM capture_sessions WHERE id = ?1",
             [session_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| invalid(format!("capture session {session_id} does not exist")))?;
     if session.1.is_some() {
         return Err(invalid(format!("capture session {session_id} has ended")));
+    }
+    if !session.2 {
+        return Err(invalid(format!(
+            "capture session {session_id} is not armed to capture"
+        )));
     }
     Ok(session.0)
 }
@@ -3209,6 +3220,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn control_sessions_reject_ingest_until_armed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let session = store
+            .create_session_with_capture(
+                CreateSession {
+                    label: "extension control".into(),
+                    source: "extension:test".into(),
+                    scope_profile_id: None,
+                },
+                false,
+            )
+            .unwrap();
+        let event = HttpCaptureEvent {
+            sequence: 1,
+            captured_at: None,
+            duration_ms: None,
+            request: request("https://example.com/control"),
+            response: None,
+            error: None,
+            tab_id: None,
+            initiator: None,
+            parent_sequence: None,
+            metadata: serde_json::json!({}),
+        };
+        let batch = || HttpIngestBatch {
+            producer_id: "extension-1".into(),
+            session_id: session.id.clone(),
+            events: vec![event.clone()],
+        };
+
+        assert!(store.ingest_http(batch()).is_err());
+        store.set_session_capture(&session.id, true).unwrap();
+        let accepted = store.ingest_http(batch()).unwrap();
+        assert!(matches!(accepted[0].status, IngestStatus::Accepted));
     }
 
     #[test]
